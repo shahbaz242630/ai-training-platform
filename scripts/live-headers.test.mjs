@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   PAGES,
   checkHeaders,
+  describeSource,
   hasTurnstileKey,
   nonceOf,
   probeOrigin,
@@ -73,8 +74,73 @@ describe("checkHeaders", () => {
   });
 });
 
+/*
+  A refused request has to name who refused it: in December 2026 four daily
+  runs answered 403 and the log could not say whether real visitors were hit.
+*/
+describe("describeSource", () => {
+  const answer = (headers, body) => new Response(body, { status: 403, headers });
+
+  it("tells a Cloudflare challenge from the app's own refusal", async () => {
+    const cloudflare = await describeSource(
+      answer(
+        { server: "cloudflare", "cf-ray": "abc-SEA", "cf-mitigated": "challenge" },
+        "<html><head><title>Just a moment...</title></head></html>",
+      ),
+    );
+    expect(cloudflare).toContain("cf-mitigated=challenge");
+    expect(cloudflare).toContain("cf-ray=abc-SEA");
+    expect(cloudflare).toContain('page title "Just a moment..."');
+
+    const app = await describeSource(answer({ server: "cloudflare" }, "Forbidden"));
+    expect(app).toContain("as the app's gate sends");
+    expect(app).not.toContain("cf-mitigated");
+  });
+
+  it("never prints a cookie, a header it does not know, or the body itself", async () => {
+    const said = await describeSource(
+      answer({ "set-cookie": "__cf_bm=cookie-value", "x-other": "other-value" }, "body-value"),
+    );
+    expect(said).not.toMatch(/cookie|other-value|body-value/);
+    expect(said).toContain("body of 10 characters, no title");
+  });
+
+  it("keeps a hostile title to one short line, so it cannot write its own log lines", async () => {
+    const said = await describeSource(
+      answer({}, `<title>one\n::error::two\u001b[31m${"x".repeat(500)}</title>`),
+    );
+    expect(said).not.toMatch(/[^\x20-\x7e]/);
+    expect(said.length).toBeLessThan(200);
+  });
+
+  it("still reports when the body cannot be read", async () => {
+    const said = await describeSource({
+      headers: new Headers({ server: "hcdn" }),
+      text: () => Promise.reject(new Error("reset")),
+    });
+    expect(said).toBe("server=hcdn; body could not be read");
+  });
+});
+
 describe("run", () => {
-  const response = (status, headers) => ({ status, headers: { get: getter(headers) } });
+  const response = (status, headers) => ({
+    status,
+    headers: { get: getter(headers) },
+    text: () => Promise.resolve(""),
+  });
+
+  it("fails on a 403 and prints who sent it, for every page", async () => {
+    const errors = [];
+    const code = await run({
+      base: "https://live.example",
+      fetchImpl: () => Promise.resolve(response(403, { "cf-mitigated": "challenge" })),
+      error: (m) => errors.push(m),
+    });
+    expect(code).toBe(1);
+    for (const page of PAGES) {
+      expect(errors.join("\n")).toContain(`${page.path}: status 403 (cf-mitigated=challenge;`);
+    }
+  });
 
   it("asks for a fresh nonce twice and fails when the same one comes back: the page is cached", async () => {
     const fetchImpl = (url) =>
