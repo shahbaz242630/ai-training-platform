@@ -99,6 +99,55 @@ export function hasTurnstileKey(html) {
   return /turnstileSiteKey\\?"\s*:\s*\\?"0x[0-9A-Za-z_-]{10,}/.test(html);
 }
 
+/** Headers that say which layer answered. An allow-list: cookies and the rest are never printed. */
+const SOURCE_HEADERS = [
+  "server",
+  "cf-ray",
+  "cf-mitigated",
+  "cf-cache-status",
+  "x-hcdn-request-id",
+  "x-hcdn-cache-status",
+  "platform",
+  "x-nextjs-cache",
+  "content-type",
+  "cache-control",
+  "retry-after",
+];
+
+/** A run log is public and one line per problem: printable characters only, and not many. */
+const short = (text) =>
+  text
+    .replace(/[^\x20-\x7e]+/g, " ")
+    .trim()
+    .slice(0, 100);
+
+/**
+ * Who sent an unexpected status. Three layers can refuse a request and a bare
+ * "403" names none of them (December 2026: four daily runs, no way to tell):
+ *   Cloudflare     "cf-mitigated: challenge", or a page titled by Cloudflare.
+ *   the host       a page of its own, or its own headers.
+ *   the app        the origin gate in src/proxy.ts: the one word "Forbidden".
+ * "server" and "cf-ray" alone prove nothing: Cloudflare adds both to every
+ * answer it passes on.
+ */
+export async function describeSource(response) {
+  const seen = SOURCE_HEADERS.flatMap((name) => {
+    const value = response.headers.get(name);
+    return value === null ? [] : [`${name}=${short(value)}`];
+  });
+  let body;
+  try {
+    const text = await response.text();
+    const title = /<title[^<>]*>([^<]*)/i.exec(text)?.[1];
+    if (text.trim() === "Forbidden") body = 'body is exactly "Forbidden", as the app\'s gate sends';
+    else if (title !== undefined) body = `page title "${short(title)}"`;
+    else body = `body of ${text.length} characters, no title`;
+  } catch {
+    body = "body could not be read";
+  }
+  return [...seen, body].join("; ");
+}
+
 /**
  * The status the host answers with when asked directly, skipping Cloudflare.
  * The origin gate (audit s101 #21) must answer 403. The host's certificate
@@ -141,7 +190,7 @@ export async function run({
   for (const page of PAGES) {
     const response = await fetchImpl(`${root}${page.path}`, { redirect: "manual" });
     if (response.status !== 200) {
-      problems.push(`${page.path}: status ${response.status}`);
+      problems.push(`${page.path}: status ${response.status} (${await describeSource(response)})`);
       continue;
     }
     problems.push(...checkHeaders(page, (name) => response.headers.get(name)));
@@ -152,7 +201,9 @@ export async function run({
       // A nonce served from a cache is a nonce an attacker can read and reuse.
       const again = await fetchImpl(`${root}${page.path}`, { redirect: "manual" });
       if (again.status !== 200) {
-        problems.push(`${page.path}: status ${again.status} on the second request`);
+        problems.push(
+          `${page.path}: status ${again.status} on the second request (${await describeSource(again)})`,
+        );
         continue;
       }
       const first = nonceOf(response.headers.get("content-security-policy"));
